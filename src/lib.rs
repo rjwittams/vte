@@ -69,6 +69,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     ignoring: bool,
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
+    apc_escaped: bool,
 }
 
 impl Parser {
@@ -181,7 +182,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             State::Escape => self.advance_esc(performer, byte),
             State::EscapeIntermediate => self.advance_esc_intermediate(performer, byte),
             State::OscString => self.advance_osc_string(performer, byte),
-            State::SosPmApcString => self.anywhere(performer, byte),
+            State::SosPmApcString => self.advance_apc_string(performer, byte),
             State::Ground => unreachable!(),
         }
     }
@@ -358,7 +359,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
             },
-            0x58 => self.state = State::SosPmApcString,
+            0x58 => {
+                performer.apc_start();
+                self.apc_escaped = false;
+                self.state = State::SosPmApcString
+            },
             0x59..=0x5A => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -376,7 +381,11 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.osc_num_params = 0;
                 self.state = State::OscString
             },
-            0x5E..=0x5F => self.state = State::SosPmApcString,
+            0x5E..=0x5F => {
+                performer.apc_start();
+                self.apc_escaped = false;
+                self.state = State::SosPmApcString
+            },
             0x60..=0x7E => {
                 performer.esc_dispatch(self.intermediates(), self.ignoring, byte);
                 self.state = State::Ground
@@ -448,6 +457,49 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
                 self.state = State::Escape
             },
             _ => (),
+        }
+    }
+
+    #[inline(always)]
+    fn advance_apc_string<P: Perform>(&mut self, performer: &mut P, byte: u8) {
+        if self.apc_escaped {
+            self.apc_escaped = false;
+            match byte {
+                b'\\' => {
+                    performer.apc_end(false);
+                    self.state = State::Ground;
+                },
+                0x18 | 0x1A => {
+                    performer.apc_end(true);
+                    performer.execute(byte);
+                    self.state = State::Ground;
+                },
+                _ => {
+                    performer.apc_put(0x1B);
+                    performer.apc_put(byte);
+                },
+            }
+            return;
+        }
+
+        match byte {
+            0x07 => {
+                performer.apc_end(false);
+                self.state = State::Ground;
+            },
+            0x18 | 0x1A => {
+                performer.apc_end(true);
+                performer.execute(byte);
+                self.state = State::Ground;
+            },
+            0x1B => {
+                self.apc_escaped = true;
+            },
+            0x9C => {
+                performer.apc_end(false);
+                self.state = State::Ground;
+            },
+            _ => performer.apc_put(byte),
         }
     }
 
@@ -763,6 +815,17 @@ enum State {
 pub trait Perform {
     /// Draw a character to the screen and update states.
     fn print(&mut self, _c: char) {}
+
+    /// Called when an APC/SOS/PM string is started.
+    fn apc_start(&mut self) {}
+
+    /// Pass bytes as part of an APC/SOS/PM string.
+    fn apc_put(&mut self, _byte: u8) {}
+
+    /// Called when an APC/SOS/PM string is terminated.
+    ///
+    /// `interrupted` is true when terminated by CAN/SUB rather than ST/BEL.
+    fn apc_end(&mut self, _interrupted: bool) {}
 
     /// Execute a C0 or C1 control function.
     fn execute(&mut self, _byte: u8) {}
